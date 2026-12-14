@@ -249,6 +249,24 @@ class SettingsController
         add_action('fluentform/form_settings_menu', [$this, 'pushSettings'], 10, 2);
         add_filter('fluentform/form_fields_update', [$this, 'handleFormFieldUpdate'], 10, 2);
         add_action('fluentform/after_form_delete', [$this, 'removeWpmlStrings'], 10, 1);
+        add_action('fluentform/form_duplicated', [$this, 'registerCopiedFormStrings'], 10, 1);
+        add_action('fluentform/form_imported', [$this, 'registerCopiedFormStrings'], 10, 1);
+    }
+
+    /**
+     * Hook callback for a duplicated or imported form, so this must stay public.
+     *
+     * @param int $formId
+     */
+    public function registerCopiedFormStrings($formId)
+    {
+        $form = Form::find($formId);
+
+        if (!$form) {
+            return;
+        }
+
+        $this->handleFormFieldUpdate($form->form_fields, $formId);
     }
 
     public function getWpmlSettings()
@@ -2902,6 +2920,10 @@ class SettingsController
         }
 
         if (!$fieldIdentifier) {
+            // Imported or old forms can hold a container with no identifier; its fields keep the outer prefix.
+            if (isset($field->element) && in_array($field->element, ['container', 'repeater_container'], true)) {
+                $this->extractContainerColumnStrings($fields, $field, $formId, $prefix);
+            }
             return;
         }
 
@@ -3126,18 +3148,7 @@ class SettingsController
 
             case 'container':
             case 'repeater_container':
-                $containerPrefix = $fieldIdentifier . '_container_';
-                if (!empty($field->columns)) {
-                    foreach ($field->columns as $columnIndex => $column) {
-                        if (!empty($column->fields)) {
-                            foreach ($column->fields as $columnFieldIndex => $columnField) {
-                                if (isset($columnField->attributes->name) || isset($columnField->uniqElKey)) {
-                                    $this->extractFieldStrings($fields, $columnField, $formId, $containerPrefix);
-                                }
-                            }
-                        }
-                    }
-                }
+                $this->extractContainerColumnStrings($fields, $field, $formId, $fieldIdentifier . '_container_');
                 break;
 
             case 'repeater_field':
@@ -3374,6 +3385,23 @@ class SettingsController
                     $fields["{$fieldIdentifier}->shortcode"] = $field->settings->shortcode;
                 }
                 break;
+        }
+    }
+
+    private function extractContainerColumnStrings(&$fields, $container, $formId, $prefix)
+    {
+        if (empty($container->columns)) {
+            return;
+        }
+
+        foreach ($container->columns as $column) {
+            if (empty($column->fields)) {
+                continue;
+            }
+
+            foreach ($column->fields as $columnField) {
+                $this->extractFieldStrings($fields, $columnField, $formId, $prefix);
+            }
         }
     }
 
@@ -4464,6 +4492,9 @@ class SettingsController
                 (isset($field['uniqElKey']) ? $field['uniqElKey'] : null);
 
             if (!$fieldName) {
+                if (isset($field['element']) && in_array($field['element'], ['container', 'repeater_container'], true)) {
+                    $this->updateContainerColumnTranslations($field, $translations, $prefix);
+                }
                 continue;
             }
 
@@ -4480,7 +4511,8 @@ class SettingsController
                 case 'address':
                     if (!empty($field['fields'])) {
                         foreach ($field['fields'] as $subFieldName => &$subField) {
-                            $subFieldKey = $fullFieldName . '_' . $subFieldName;
+                            // Registration keys a sub-field by its attributes.name, which can differ from the array key.
+                            $subFieldKey = $fullFieldName . '_' . ArrayHelper::get($subField, 'attributes.name', $subFieldName);
                             $this->updateFieldTranslations($subField, $subFieldKey, $translations);
                         }
                     }
@@ -4489,38 +4521,7 @@ class SettingsController
                 // Handle container and repeater_container
                 case 'container':
                 case 'repeater_container':
-                    $containerPrefix = $fullFieldName . '_container_';
-                    if (!empty($field['columns'])) {
-                        foreach ($field['columns'] as &$column) {
-                            if (!empty($column['fields'])) {
-                                foreach ($column['fields'] as &$columnField) {
-                                    $columnFieldName = isset($columnField['attributes']['name']) ?
-                                        $columnField['attributes']['name'] :
-                                        (isset($columnField['uniqElKey']) ? $columnField['uniqElKey'] : null);
-
-                                    if ($columnFieldName) {
-                                        $fullColumnFieldName = $containerPrefix . $columnFieldName;
-                                        $this->updateFieldTranslations($columnField, $fullColumnFieldName,
-                                            $translations);
-
-                                        // Recursively handle nested fields within containers
-                                        if (in_array($columnField['element'], [
-                                            'input_name',
-                                            'address',
-                                            'container',
-                                            'repeater_container',
-                                            'repeater_field'
-                                        ])) {
-                                            $tempFields = [$columnField];
-                                            $tempFields = $this->updateFormFieldsWithTranslations($tempFields,
-                                                $translations, $containerPrefix);
-                                            $columnField = $tempFields[0];
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    $this->updateContainerColumnTranslations($field, $translations, $fullFieldName . '_container_');
                     break;
 
                 case 'repeater_field':
@@ -4579,6 +4580,21 @@ class SettingsController
         }
 
         return $fields;
+    }
+
+    private function updateContainerColumnTranslations(&$container, $translations, $prefix)
+    {
+        if (empty($container['columns'])) {
+            return;
+        }
+
+        foreach ($container['columns'] as &$column) {
+            if (empty($column['fields'])) {
+                continue;
+            }
+
+            $column['fields'] = $this->updateFormFieldsWithTranslations($column['fields'], $translations, $prefix);
+        }
     }
 
     private function updateFieldTranslations(&$field, $fieldName, $translations)
