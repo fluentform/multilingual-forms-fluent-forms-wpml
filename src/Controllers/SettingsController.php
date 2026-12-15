@@ -9,6 +9,7 @@ use FluentForm\App\Models\Submission;
 use FluentForm\App\Modules\Acl\Acl;
 use FluentForm\App\Modules\Form\FormDataParser;
 use FluentForm\App\Modules\Form\FormFieldsParser;
+use FluentForm\App\Services\FluentConversational\Classes\Form as ConversationalForm;
 use FluentForm\App\Services\FormBuilder\Notifications\EmailNotification;
 use FluentForm\App\Services\FormBuilder\ShortCodeParser;
 use FluentForm\App\Services\Integrations\GlobalNotificationManager;
@@ -71,6 +72,8 @@ class SettingsController
         add_filter('wpml_active_string_package_kinds', [$this, 'addFormPackageKind']);
         
         add_filter('fluentform/ajax_url', [$this, 'setAjaxLanguage'], 10, 1);
+        add_filter('fluentform/global_form_vars', [$this, 'translateConversationalFormVars'], 10, 1);
+        add_filter('fluentform/rendering_field_data_save_progress_button', [$this, 'translateConversationalSaveProgressButton'], 10, 2);
         add_filter('fluentform/rendering_form', [$this, 'setWpmlForm'], 10, 1);
 
         // For the submit path: SubmissionHandlerService uses Form::find() and
@@ -250,6 +253,24 @@ class SettingsController
         add_action('fluentform/form_settings_menu', [$this, 'pushSettings'], 10, 2);
         add_filter('fluentform/form_fields_update', [$this, 'handleFormFieldUpdate'], 10, 2);
         add_action('fluentform/after_form_delete', [$this, 'removeWpmlStrings'], 10, 1);
+        add_action('fluentform/form_duplicated', [$this, 'registerCopiedFormStrings'], 10, 1);
+        add_action('fluentform/form_imported', [$this, 'registerCopiedFormStrings'], 10, 1);
+    }
+
+    /**
+     * Hook callback for a duplicated or imported form, so this must stay public.
+     *
+     * @param int $formId
+     */
+    public function registerCopiedFormStrings($formId)
+    {
+        $form = Form::find($formId);
+
+        if (!$form) {
+            return;
+        }
+
+        $this->handleFormFieldUpdate($form->form_fields, $formId);
     }
 
     public function getWpmlSettings()
@@ -407,7 +428,7 @@ class SettingsController
 
         // Extract and register regular form fields
         $fields = isset($decodedFields->fields) ? $decodedFields->fields : [];
-        $this->extractAndRegisterStrings($fields, $formId, $package);
+        $fieldStrings = $this->extractAndRegisterStrings($fields, $formId, $package);
 
         // Extract and register submit button
         if (isset($decodedFields->submitButton)) {
@@ -428,9 +449,12 @@ class SettingsController
             }
         }
 
-        if (isset($form->settings)) {
-            $this->extractAndRegisterFormSettingsStrings($form->settings, $formId, $package);
-        }
+        $settingsStrings = isset($form->settings)
+            ? $this->extractAndRegisterFormSettingsStrings($form->settings, $formId, $package)
+            : [];
+
+        $this->moveSurveyCopyTranslationsToLabels($formId, $fieldStrings);
+        $this->moveLegacyKeyTranslationsToCurrentKeys($formId, $settingsStrings);
 
         // Finish the registration process
         do_action('wpml_delete_unused_package_strings', $package);
@@ -506,6 +530,40 @@ class SettingsController
             $url = add_query_arg(['lang' => $sitepress->get_current_language()], $url);
         }
         return $url;
+    }
+
+    /**
+     * Translates the conversational app's i18n texts. Leaves ajaxurl alone:
+     * the conversational JS appends "?action=" to it, so a query string breaks coupons.
+     *
+     * @param array $vars
+     * @return array
+     */
+    public function translateConversationalFormVars($vars)
+    {
+        $formId = (int) ArrayHelper::get($vars, 'form_id');
+
+        if (!isset($vars['i18n']) || !is_array($vars['i18n']) || !Helper::isConversionForm($formId)) {
+            return $vars;
+        }
+
+        if (!$this->isWpmlEnabledOnForm($formId)) {
+            return $vars;
+        }
+
+        $form = $this->getCachedFormModel($formId);
+
+        if (!$form) {
+            return $vars;
+        }
+
+        foreach ($vars['i18n'] as $key => $text) {
+            if (is_string($text) && $text !== '') {
+                $vars['i18n'][$key] = $this->translateFormStringWithFallback($text, $form, "form_{$formId}_conversational_{$key}");
+            }
+        }
+
+        return $vars;
     }
 
     /**
@@ -2202,6 +2260,26 @@ class SettingsController
         return $defaults;
     }
 
+    /**
+     * Conversational forms skip fluentform/save_progress_button_text, so translate button_ui.text here.
+     *
+     * @param array $field
+     * @param object $form
+     * @return array
+     */
+    public function translateConversationalSaveProgressButton($field, $form)
+    {
+        $buttonText = ArrayHelper::get($field, 'settings.button_ui.text');
+
+        if (!is_string($buttonText) || $buttonText === '' || !is_object($form) || !Helper::isConversionForm($form->id)) {
+            return $field;
+        }
+
+        $field['settings']['button_ui']['text'] = $this->translateSaveProgressButtonText($buttonText, $form);
+
+        return $field;
+    }
+
     public function translateSaveProgressButtonText($text, $form)
     {
         if (!$this->isWpmlEnabledOnForm($form->id)) {
@@ -2226,7 +2304,26 @@ class SettingsController
             return $translated;
         }
 
+        $fieldName = $this->findFieldNameByLabel($form, $label);
+        if ($fieldName) {
+            $translated = apply_filters('wpml_translate_string', $label, "{$fieldName}->Label", $package);
+            if ($translated !== $label) {
+                return $translated;
+            }
+        }
+
         return apply_filters('wpml_translate_string', $label, "form_{$form->id}_survey_field_label", $package);
+    }
+
+    private function findFieldNameByLabel($form, $label)
+    {
+        foreach ($this->getFormInputs($form, ['label']) as $fieldName => $input) {
+            if (ArrayHelper::get($input, 'label') === $label) {
+                return $fieldName;
+            }
+        }
+
+        return null;
     }
 
     public function translateSurveyVotesText($text, $form)
@@ -2669,7 +2766,7 @@ class SettingsController
     {
         $this->setNotificationContext(
             ArrayHelper::get($feed, 'id'),
-            is_object($entry) ? ArrayHelper::get((array) $entry, 'id') : ArrayHelper::get($entry, 'id'),
+            is_object($entry) ? $entry->id : ArrayHelper::get($entry, 'id'),
             $formData,
             $form
         );
@@ -2870,6 +2967,189 @@ class SettingsController
         return $kinds;
     }
 
+    // wpml_delete_unused_package_strings drops the md5 survey copies next; keep translations that exist only there.
+    private function moveSurveyCopyTranslationsToLabels($formId, $fieldStrings)
+    {
+        $copyNamesByLabel = $this->mapLabelNamesToSurveyCopyNames($formId, $fieldStrings);
+
+        if (!$copyNamesByLabel || !function_exists('icl_add_string_translation')) {
+            return;
+        }
+
+        $context = 'fluent-forms-' . $formId;
+        $stringNames = array_merge(array_keys($copyNamesByLabel), array_values($copyNamesByLabel));
+
+        foreach ($this->getTranslatedLanguagesOfStrings($context, array_values($copyNamesByLabel)) as $language) {
+            $stored = $this->getStoredWpmlTranslations($context, $stringNames, $language);
+
+            foreach ($copyNamesByLabel as $labelName => $copyName) {
+                if (!$this->shouldSurveyCopyReplaceLabel($stored, $copyName, $labelName)) {
+                    continue;
+                }
+
+                $stringId = icl_get_string_id($fieldStrings[$labelName], $context, $labelName);
+                if ($stringId) {
+                    icl_add_string_translation($stringId, $language, $stored[$copyName]['value'], (int) $stored[$copyName]['status']);
+                }
+            }
+        }
+    }
+
+    // wpml_delete_unused_package_strings drops the alias and index keys next; keep translations that exist only there.
+    private function moveLegacyKeyTranslationsToCurrentKeys($formId, $currentStrings)
+    {
+        if (!function_exists('icl_add_string_translation')) {
+            return;
+        }
+
+        $legacyNamesByCurrentName = [];
+
+        foreach ($currentStrings as $currentName => $value) {
+            $legacyNames = array_merge(
+                $this->getLegacyTranslationKeys($currentName),
+                $this->getLegacyNotificationTranslationKeys($currentName)
+            );
+            // A feed's index key can equal another feed's meta-id key; that one is a current key, not a legacy one.
+            $legacyNames = array_diff($legacyNames, array_keys($currentStrings));
+
+            if ($legacyNames) {
+                $legacyNamesByCurrentName[$currentName] = $legacyNames;
+            }
+        }
+
+        if (!$legacyNamesByCurrentName) {
+            return;
+        }
+
+        $context = 'fluent-forms-' . $formId;
+        $allLegacyNames = array_merge(...array_values($legacyNamesByCurrentName));
+        $stringNames = array_merge(array_keys($legacyNamesByCurrentName), $allLegacyNames);
+
+        foreach ($this->getTranslatedLanguagesOfStrings($context, $allLegacyNames) as $language) {
+            $stored = $this->getStoredWpmlTranslations($context, $stringNames, $language);
+
+            foreach ($legacyNamesByCurrentName as $currentName => $legacyNames) {
+                $legacyName = $this->findMovableLegacyName($stored, $currentName, $legacyNames);
+                if (!$legacyName) {
+                    continue;
+                }
+
+                $stringId = icl_get_string_id($currentStrings[$currentName], $context, $currentName);
+                if (!$stringId) {
+                    continue;
+                }
+
+                $status = $this->getLegacyTranslationStatus($stored, $legacyName, $currentName);
+                icl_add_string_translation($stringId, $language, $stored[$legacyName]['value'], $status);
+            }
+        }
+    }
+
+    // Keep the translation WPML served visitors (complete, then needs update, then a draft); a job-bound one is never touched.
+    private function findMovableLegacyName($storedTranslations, $currentName, $legacyNames)
+    {
+        $currentStatus = isset($storedTranslations[$currentName]) ? (int) $storedTranslations[$currentName]['status'] : ICL_TM_NOT_TRANSLATED;
+        $bestRank = $this->getServedTranslationRank($this->hasTranslationText($storedTranslations, $currentName), $currentStatus);
+        if ($bestRank === null) {
+            return null;
+        }
+
+        $movableName = null;
+
+        foreach ($legacyNames as $legacyName) {
+            if (!$this->hasTranslationText($storedTranslations, $legacyName)) {
+                continue;
+            }
+
+            $rank = $this->getServedTranslationRank(true, $this->getLegacyTranslationStatus($storedTranslations, $legacyName, $currentName));
+            if ($rank !== null && $rank > $bestRank) {
+                $bestRank = $rank;
+                $movableName = $legacyName;
+            }
+        }
+
+        return $movableName;
+    }
+
+    // The legacy key kept its old source, so a complete translation of since-edited text moves as needs update.
+    private function getLegacyTranslationStatus($storedTranslations, $legacyName, $currentName)
+    {
+        $status = (int) $storedTranslations[$legacyName]['status'];
+        $currentSource = isset($storedTranslations[$currentName]) ? (string) $storedTranslations[$currentName]['source'] : '';
+
+        if ($status === ICL_TM_COMPLETE && (string) $storedTranslations[$legacyName]['source'] !== $currentSource) {
+            return ICL_TM_NEEDS_UPDATE;
+        }
+
+        return $status;
+    }
+
+    private function getServedTranslationRank($hasText, $status)
+    {
+        $ranks = [ICL_TM_NOT_TRANSLATED => 0, ICL_TM_NEEDS_UPDATE => 1, ICL_TM_COMPLETE => 2];
+
+        if (!isset($ranks[$status])) {
+            return null;
+        }
+
+        return $hasText ? $ranks[$status] : -1;
+    }
+
+    private function mapLabelNamesToSurveyCopyNames($formId, $fieldStrings)
+    {
+        $copyNamesByLabel = [];
+
+        foreach ($fieldStrings as $name => $value) {
+            if (is_string($value) && substr($name, -strlen('->Label')) === '->Label') {
+                $copyNamesByLabel[$name] = "form_{$formId}_survey_field_label_" . md5($value);
+            }
+        }
+
+        return $copyNamesByLabel;
+    }
+
+    private function getTranslatedLanguagesOfStrings($context, $stringNames)
+    {
+        global $wpdb;
+
+        return $wpdb->get_col($wpdb->prepare(
+            "SELECT DISTINCT translations.language
+            FROM {$wpdb->prefix}icl_strings AS strings
+            INNER JOIN {$wpdb->prefix}icl_string_translations AS translations ON strings.id = translations.string_id
+            WHERE strings.context = %s
+            AND strings.name IN (" . implode(', ', array_fill(0, count($stringNames), '%s')) . ')',
+            array_merge([$context], $stringNames)
+        ));
+    }
+
+    // Visitors were served the copy first whenever WPML serves it (complete or needs update), so it keeps winning.
+    private function shouldSurveyCopyReplaceLabel($storedTranslations, $copyName, $labelName)
+    {
+        if (!$this->hasTranslationText($storedTranslations, $copyName)) {
+            return false;
+        }
+
+        $copy = $storedTranslations[$copyName];
+        $copyStatus = (int) $copy['status'];
+        $labelHasText = $this->hasTranslationText($storedTranslations, $labelName);
+        $labelIsComplete = $labelHasText && (int) $storedTranslations[$labelName]['status'] === ICL_TM_COMPLETE;
+
+        if ($copyStatus === ICL_TM_COMPLETE) {
+            return !$labelIsComplete || $storedTranslations[$labelName]['value'] !== $copy['value'];
+        }
+
+        if ($copyStatus === ICL_TM_NEEDS_UPDATE) {
+            return !$labelIsComplete;
+        }
+
+        return $copyStatus === ICL_TM_NOT_TRANSLATED && !$labelHasText;
+    }
+
+    private function hasTranslationText($storedTranslations, $stringName)
+    {
+        return isset($storedTranslations[$stringName]) && (string) $storedTranslations[$stringName]['value'] !== '';
+    }
+
     private function extractAndRegisterStrings($fields, $formId, $package)
     {
         $extractedFields = [];
@@ -2890,7 +3170,7 @@ class SettingsController
                 $type = 'AREA';
             }
 
-            $this->registerWpmlStringWithAliases($value, $key, $package, $formId, $type);
+            do_action('wpml_register_string', $value, $key, $package, $formId, $type);
         }
 
         return $extractedFields;
@@ -2918,6 +3198,10 @@ class SettingsController
         }
 
         if (!$fieldIdentifier) {
+            // Imported or old forms can hold a container with no identifier; its fields keep the outer prefix.
+            if (isset($field->element) && in_array($field->element, ['container', 'repeater_container'], true)) {
+                $this->extractContainerColumnStrings($fields, $field, $formId, $prefix);
+            }
             return;
         }
 
@@ -2926,10 +3210,9 @@ class SettingsController
         // Extract common fields
         if (!empty($field->settings->label)) {
             $fields["{$fieldIdentifier}->Label"] = $field->settings->label;
-            $fields["form_{$formId}_survey_field_label_" . md5($field->settings->label)] = $field->settings->label;
         }
 
-        if (!empty($field->settings->admin_label)) {
+        if (!empty($field->settings->admin_field_label)) {
             $fields["{$fieldIdentifier}->admin_label"] = $field->settings->admin_field_label;
         }
 
@@ -3037,6 +3320,10 @@ class SettingsController
                 if (!empty($field->settings->tnc_html)) {
                     $fields["{$fieldIdentifier}->tnc_html"] = $field->settings->tnc_html;
                 }
+
+                if (Helper::isConversionForm($formId)) {
+                    $fields += $this->getConversationalAnswerStrings($field, $fieldIdentifier);
+                }
                 break;
 
             case 'custom_html':
@@ -3142,18 +3429,7 @@ class SettingsController
 
             case 'container':
             case 'repeater_container':
-                $containerPrefix = $fieldIdentifier . '_container_';
-                if (!empty($field->columns)) {
-                    foreach ($field->columns as $columnIndex => $column) {
-                        if (!empty($column->fields)) {
-                            foreach ($column->fields as $columnFieldIndex => $columnField) {
-                                if (isset($columnField->attributes->name) || isset($columnField->uniqElKey)) {
-                                    $this->extractFieldStrings($fields, $columnField, $formId, $containerPrefix);
-                                }
-                            }
-                        }
-                    }
-                }
+                $this->extractContainerColumnStrings($fields, $field, $formId, $fieldIdentifier . '_container_');
                 break;
 
             case 'repeater_field':
@@ -3393,6 +3669,23 @@ class SettingsController
         }
     }
 
+    private function extractContainerColumnStrings(&$fields, $container, $formId, $prefix)
+    {
+        if (empty($container->columns)) {
+            return;
+        }
+
+        foreach ($container->columns as $column) {
+            if (empty($column->fields)) {
+                continue;
+            }
+
+            foreach ($column->fields as $columnField) {
+                $this->extractFieldStrings($fields, $columnField, $formId, $prefix);
+            }
+        }
+    }
+
     // Extract translatable strings from form settings
     private function extractAndRegisterFormSettingsStrings($settings, $formId, $package)
     {
@@ -3483,18 +3776,16 @@ class SettingsController
             ->where('meta_key', 'notifications')
             ->get();
 
-        foreach ($notificationMetas as $notificationIndex => $meta) {
+        foreach ($notificationMetas as $meta) {
             $notification = json_decode($meta->value, true);
             if (!$notification) {
                 continue;
             }
             if (!empty($notification['subject'])) {
                 $extractedStrings["form_{$formId}_notification_{$meta->id}_subject"] = $notification['subject'];
-                $extractedStrings["form_{$formId}_notification_{$notificationIndex}_subject"] = $notification['subject'];
             }
             if (!empty($notification['message'])) {
                 $extractedStrings["form_{$formId}_notification_{$meta->id}_message"] = $notification['message'];
-                $extractedStrings["form_{$formId}_notification_{$notificationIndex}_message"] = $notification['message'];
             }
         }
 
@@ -3883,14 +4174,72 @@ class SettingsController
         $extractedStrings["form_{$formId}_too_many_requests_message"] = __('Too Many Requests.', 'fluentform');
         $extractedStrings["form_{$formId}_quiz_personality_fallback_label"] = __('Did not match any options!', 'fluentformpro');
 
+        $extractedStrings += $this->getConversationalTextStrings($formId);
+
         foreach ($extractedStrings as $key => $value) {
             $type = 'LINE';
             if (is_string($value) && (preg_match('/{([^}]+)}/', $value) || preg_match('/#([^#]+)#/', $value) || strpos($value, '<') !== false)) {
                 $type = 'AREA';
             }
 
-            $this->registerWpmlStringWithAliases($value, $key, $package, $formId, $type);
+            do_action('wpml_register_string', $value, $key, $package, $formId, $type);
         }
+
+        return $extractedStrings;
+    }
+
+    /**
+     * Conversational i18n texts keyed by WPML string name; empty for a normal form.
+     * Uses free's saved-or-default values, so the source matches what the page sends.
+     *
+     * @param int $formId
+     * @return array
+     */
+    private function getConversationalTextStrings($formId)
+    {
+        if (!Helper::isConversionForm($formId)) {
+            return [];
+        }
+
+        $metaSettings = (new ConversationalForm())->getMetaSettings($formId);
+        $strings = [];
+
+        foreach ((array) ArrayHelper::get($metaSettings, 'i18n', []) as $key => $text) {
+            if (is_string($text) && $text !== '') {
+                $strings["form_{$formId}_conversational_{$key}"] = $text;
+            }
+        }
+
+        return $strings;
+    }
+
+    /**
+     * Accept/decline answers keyed by WPML string name; defaults mirror the conversational Converter's literals.
+     *
+     * @param object $field
+     * @param string $fieldIdentifier
+     * @return array
+     */
+    private function getConversationalAnswerStrings($field, $fieldIdentifier)
+    {
+        $settings = (array) $field->settings;
+        $answers = ['tc_agree_text' => 'I accept'];
+
+        if ($field->element === 'terms_and_condition' && !ArrayHelper::isTrue($settings, 'hide_disagree')) {
+            $answers['tc_dis_agree_text'] = 'I don\'t accept';
+        }
+
+        $strings = [];
+
+        foreach ($answers as $key => $defaultText) {
+            $text = ArrayHelper::get($settings, $key, $defaultText);
+
+            if (is_string($text) && $text !== '') {
+                $strings["{$fieldIdentifier}->{$key}"] = $text;
+            }
+        }
+
+        return $strings;
     }
 
     private function resolveConditionalConfirmationMetaId($formId, $confirmation)
@@ -3929,7 +4278,7 @@ class SettingsController
     {
         $package = $this->getFormPackage($form);
 
-        $this->registerWpmlStringWithAliases($value, $translationKey, $package, $form->id, $type);
+        do_action('wpml_register_string', $value, $translationKey, $package, $form->id, $type);
 
         return $this->translateWithKeyFallback($value, $package, $translationKey);
     }
@@ -4222,15 +4571,6 @@ class SettingsController
         return $translated;
     }
 
-    private function registerWpmlStringWithAliases($value, $translationKey, $package, $formId, $type)
-    {
-        do_action('wpml_register_string', $value, $translationKey, $package, $formId, $type);
-
-        foreach ($this->getLegacyTranslationKeys($translationKey) as $legacyTranslationKey) {
-            do_action('wpml_register_string', $value, $legacyTranslationKey, $package, $formId, $type);
-        }
-    }
-
     private function getLegacyTranslationKeys($translationKey)
     {
         foreach (self::$legacyTranslationKeyMap as $currentSuffix => $legacySuffixes) {
@@ -4445,7 +4785,7 @@ class SettingsController
         $placeholders = implode(', ', array_fill(0, count($stringNames), '%s'));
         $queryArgs = array_merge([$language, $context], $stringNames);
         $sql = $wpdb->prepare(
-            "SELECT strings.name, translations.status, translations.value
+            "SELECT strings.name, strings.value AS source, translations.status, translations.value
             FROM {$stringsTable} AS strings
             LEFT JOIN {$translationsTable} AS translations
                 ON strings.id = translations.string_id
@@ -4467,6 +4807,7 @@ class SettingsController
             $result[$name] = [
                 'status' => ArrayHelper::get($row, 'status'),
                 'value'  => ArrayHelper::get($row, 'value'),
+                'source' => ArrayHelper::get($row, 'source'),
             ];
         }
 
@@ -4480,6 +4821,9 @@ class SettingsController
                 (isset($field['uniqElKey']) ? $field['uniqElKey'] : null);
 
             if (!$fieldName) {
+                if (isset($field['element']) && in_array($field['element'], ['container', 'repeater_container'], true)) {
+                    $this->updateContainerColumnTranslations($field, $translations, $prefix);
+                }
                 continue;
             }
 
@@ -4496,7 +4840,8 @@ class SettingsController
                 case 'address':
                     if (!empty($field['fields'])) {
                         foreach ($field['fields'] as $subFieldName => &$subField) {
-                            $subFieldKey = $fullFieldName . '_' . $subFieldName;
+                            // Registration keys a sub-field by its attributes.name, which can differ from the array key.
+                            $subFieldKey = $fullFieldName . '_' . ArrayHelper::get($subField, 'attributes.name', $subFieldName);
                             $this->updateFieldTranslations($subField, $subFieldKey, $translations);
                         }
                     }
@@ -4505,38 +4850,7 @@ class SettingsController
                 // Handle container and repeater_container
                 case 'container':
                 case 'repeater_container':
-                    $containerPrefix = $fullFieldName . '_container_';
-                    if (!empty($field['columns'])) {
-                        foreach ($field['columns'] as &$column) {
-                            if (!empty($column['fields'])) {
-                                foreach ($column['fields'] as &$columnField) {
-                                    $columnFieldName = isset($columnField['attributes']['name']) ?
-                                        $columnField['attributes']['name'] :
-                                        (isset($columnField['uniqElKey']) ? $columnField['uniqElKey'] : null);
-
-                                    if ($columnFieldName) {
-                                        $fullColumnFieldName = $containerPrefix . $columnFieldName;
-                                        $this->updateFieldTranslations($columnField, $fullColumnFieldName,
-                                            $translations);
-
-                                        // Recursively handle nested fields within containers
-                                        if (in_array($columnField['element'], [
-                                            'input_name',
-                                            'address',
-                                            'container',
-                                            'repeater_container',
-                                            'repeater_field'
-                                        ])) {
-                                            $tempFields = [$columnField];
-                                            $tempFields = $this->updateFormFieldsWithTranslations($tempFields,
-                                                $translations, $containerPrefix);
-                                            $columnField = $tempFields[0];
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    $this->updateContainerColumnTranslations($field, $translations, $fullFieldName . '_container_');
                     break;
 
                 case 'repeater_field':
@@ -4595,6 +4909,21 @@ class SettingsController
         }
 
         return $fields;
+    }
+
+    private function updateContainerColumnTranslations(&$container, $translations, $prefix)
+    {
+        if (empty($container['columns'])) {
+            return;
+        }
+
+        foreach ($container['columns'] as &$column) {
+            if (empty($column['fields'])) {
+                continue;
+            }
+
+            $column['fields'] = $this->updateFormFieldsWithTranslations($column['fields'], $translations, $prefix);
+        }
     }
 
     private function updateFieldTranslations(&$field, $fieldName, $translations)
@@ -4704,6 +5033,12 @@ class SettingsController
                 $key = "{$fieldName}->tnc_html";
                 if (isset($translations[$key])) {
                     $field['settings']['tnc_html'] = $translations[$key];
+                }
+
+                foreach (['tc_agree_text', 'tc_dis_agree_text'] as $answerKey) {
+                    if (isset($translations["{$fieldName}->{$answerKey}"])) {
+                        $field['settings'][$answerKey] = $translations["{$fieldName}->{$answerKey}"];
+                    }
                 }
                 break;
 
@@ -5849,13 +6184,8 @@ class SettingsController
         }
 
         if ($message === ArrayHelper::get($settings, 'email_subject')) {
-            if ($emailBodyType === 'global') {
-                return apply_filters(
-                    'wpml_translate_string',
-                    $message,
-                    'global_double_optin_email_subject',
-                    $this->getGlobalSettingsPackage()
-                );
+            if ($this->usesGlobalDoubleOptinText($form, $emailBodyType, 'email_subject')) {
+                return $this->translateGlobalDoubleOptinMessage($message, 'email_subject', 'LINE');
             }
 
             return apply_filters(
@@ -5867,13 +6197,8 @@ class SettingsController
         }
 
         if ($message === ArrayHelper::get($settings, 'email_body')) {
-            if ($emailBodyType === 'global') {
-                return apply_filters(
-                    'wpml_translate_string',
-                    $message,
-                    'global_double_optin_email_body',
-                    $this->getGlobalSettingsPackage()
-                );
+            if ($this->usesGlobalDoubleOptinText($form, $emailBodyType, 'email_body')) {
+                return $this->translateGlobalDoubleOptinMessage($message, 'email_body', 'AREA');
             }
 
             return apply_filters(
@@ -5885,6 +6210,32 @@ class SettingsController
         }
 
         return null;
+    }
+
+    // Pro sends the global text when the form uses it or leaves its own field empty.
+    private function usesGlobalDoubleOptinText($form, $emailBodyType, $field)
+    {
+        if ($emailBodyType === 'global') {
+            return true;
+        }
+
+        $formSettings = (array) Helper::getFormMeta($form->id, 'double_optin_settings', []);
+
+        return empty($formSettings[$field]);
+    }
+
+    // Pro's built-in subject/body defaults live in a private method and are never saved, so register them from the send itself.
+    private function translateGlobalDoubleOptinMessage($message, $field, $type)
+    {
+        $translationKey = 'global_double_optin_' . $field;
+        $package = $this->getGlobalSettingsPackage();
+        $saved = (array) get_option('_fluentform_double_optin_settings', []);
+
+        if (empty($saved[$field]) && GlobalSettingsController::isDefaultLanguageLocale()) {
+            do_action('wpml_register_string', $message, $translationKey, $package, 0, $type);
+        }
+
+        return apply_filters('wpml_translate_string', $message, $translationKey, $package);
     }
 
     private function getGlobalSettingsPackage()
