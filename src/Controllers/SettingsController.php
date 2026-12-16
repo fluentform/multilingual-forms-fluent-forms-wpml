@@ -255,10 +255,12 @@ class SettingsController
         add_action('fluentform/after_form_delete', [$this, 'removeWpmlStrings'], 10, 1);
         add_action('fluentform/form_duplicated', [$this, 'registerCopiedFormStrings'], 10, 1);
         add_action('fluentform/form_imported', [$this, 'registerCopiedFormStrings'], 10, 1);
+        // After Pro's double opt-in and admin approval saves (priority 10), so their new toggles are read.
+        add_action('fluentform/after_save_form_settings', [$this, 'registerCopiedFormStrings'], 20, 1);
     }
 
     /**
-     * Hook callback for a duplicated or imported form, so this must stay public.
+     * Hook callback for a duplicated or imported form, or a form settings save, so this must stay public.
      *
      * @param int $formId
      */
@@ -374,7 +376,7 @@ class SettingsController
 
         // Extract and register form settings strings
         if (isset($form->settings)) {
-            $this->extractAndRegisterFormSettingsStrings($form->settings, $formId, $package);
+            $this->extractAndRegisterFormSettingsStrings($form->settings, $formId, $package, $form->form_fields);
         }
 
         Helper::setFormMeta($formId, 'ff_wpml', $isFFWpmlEnabled);
@@ -450,11 +452,11 @@ class SettingsController
         }
 
         $settingsStrings = isset($form->settings)
-            ? $this->extractAndRegisterFormSettingsStrings($form->settings, $formId, $package)
+            ? $this->extractAndRegisterFormSettingsStrings($form->settings, $formId, $package, $formFields)
             : [];
 
-        $this->moveSurveyCopyTranslationsToLabels($formId, $fieldStrings);
-        $this->moveLegacyKeyTranslationsToCurrentKeys($formId, $settingsStrings);
+        $this->moveSurveyCopyTranslationsToLabels($formId, $fieldStrings, $package);
+        $this->moveLegacyKeyTranslationsToCurrentKeys($formId, $settingsStrings, $package);
 
         // Finish the registration process
         do_action('wpml_delete_unused_package_strings', $package);
@@ -2968,7 +2970,7 @@ class SettingsController
     }
 
     // wpml_delete_unused_package_strings drops the md5 survey copies next; keep translations that exist only there.
-    private function moveSurveyCopyTranslationsToLabels($formId, $fieldStrings)
+    private function moveSurveyCopyTranslationsToLabels($formId, $fieldStrings, $package)
     {
         $copyNamesByLabel = $this->mapLabelNamesToSurveyCopyNames($formId, $fieldStrings);
 
@@ -2978,11 +2980,17 @@ class SettingsController
 
         $context = 'fluent-forms-' . $formId;
         $stringNames = array_merge(array_keys($copyNamesByLabel), array_values($copyNamesByLabel));
+        $jobBoundCopies = [];
 
         foreach ($this->getTranslatedLanguagesOfStrings($context, array_values($copyNamesByLabel)) as $language) {
             $stored = $this->getStoredWpmlTranslations($context, $stringNames, $language);
 
             foreach ($copyNamesByLabel as $labelName => $copyName) {
+                // wpml_delete_unused_package_strings would drop a copy a WPML job still holds.
+                if (isset($stored[$copyName]) && $this->isJobBoundStatus((int) $stored[$copyName]['status'])) {
+                    $jobBoundCopies[$copyName] = $stored[$copyName]['source'];
+                }
+
                 if (!$this->shouldSurveyCopyReplaceLabel($stored, $copyName, $labelName)) {
                     continue;
                 }
@@ -2993,10 +3001,12 @@ class SettingsController
                 }
             }
         }
+
+        $this->registerPackageStrings($jobBoundCopies, [], $formId, $package);
     }
 
     // wpml_delete_unused_package_strings drops the alias and index keys next; keep translations that exist only there.
-    private function moveLegacyKeyTranslationsToCurrentKeys($formId, $currentStrings)
+    private function moveLegacyKeyTranslationsToCurrentKeys($formId, $currentStrings, $package)
     {
         if (!function_exists('icl_add_string_translation')) {
             return;
@@ -3024,11 +3034,14 @@ class SettingsController
         $context = 'fluent-forms-' . $formId;
         $allLegacyNames = array_merge(...array_values($legacyNamesByCurrentName));
         $stringNames = array_merge(array_keys($legacyNamesByCurrentName), $allLegacyNames);
+        $jobBoundLegacyStrings = [];
 
         foreach ($this->getTranslatedLanguagesOfStrings($context, $allLegacyNames) as $language) {
             $stored = $this->getStoredWpmlTranslations($context, $stringNames, $language);
 
             foreach ($legacyNamesByCurrentName as $currentName => $legacyNames) {
+                $jobBoundLegacyStrings += $this->findJobBoundLegacyStrings($stored, $currentName, $legacyNames);
+
                 $legacyName = $this->findMovableLegacyName($stored, $currentName, $legacyNames);
                 if (!$legacyName) {
                     continue;
@@ -3043,6 +3056,29 @@ class SettingsController
                 icl_add_string_translation($stringId, $language, $stored[$legacyName]['value'], $status);
             }
         }
+
+        $this->registerPackageStrings($jobBoundLegacyStrings, [], $formId, $package);
+    }
+
+    // A legacy key in a WPML job, or legacy text a job on the current key blocks, stays registered until the job ends.
+    private function findJobBoundLegacyStrings($storedTranslations, $currentName, $legacyNames)
+    {
+        $currentStatus = isset($storedTranslations[$currentName]) ? (int) $storedTranslations[$currentName]['status'] : ICL_TM_NOT_TRANSLATED;
+        $isCurrentJobBound = $this->isJobBoundStatus($currentStatus);
+        $legacyStrings = [];
+
+        foreach ($legacyNames as $legacyName) {
+            if (!isset($storedTranslations[$legacyName])) {
+                continue;
+            }
+
+            $isLegacyJobBound = $this->isJobBoundStatus((int) $storedTranslations[$legacyName]['status']);
+            if ($isLegacyJobBound || ($isCurrentJobBound && $this->hasTranslationText($storedTranslations, $legacyName))) {
+                $legacyStrings[$legacyName] = $storedTranslations[$legacyName]['source'];
+            }
+        }
+
+        return $legacyStrings;
     }
 
     // Keep the translation WPML served visitors (complete, then needs update, then a draft); a job-bound one is never touched.
@@ -3084,9 +3120,20 @@ class SettingsController
         return $status;
     }
 
+    // Any other status means a WPML job holds the translation.
+    private function getServedTranslationRanks()
+    {
+        return [ICL_TM_NOT_TRANSLATED => 0, ICL_TM_NEEDS_UPDATE => 1, ICL_TM_COMPLETE => 2];
+    }
+
+    private function isJobBoundStatus($status)
+    {
+        return !isset($this->getServedTranslationRanks()[$status]);
+    }
+
     private function getServedTranslationRank($hasText, $status)
     {
-        $ranks = [ICL_TM_NOT_TRANSLATED => 0, ICL_TM_NEEDS_UPDATE => 1, ICL_TM_COMPLETE => 2];
+        $ranks = $this->getServedTranslationRanks();
 
         if (!isset($ranks[$status])) {
             return null;
@@ -3153,18 +3200,27 @@ class SettingsController
     private function extractAndRegisterStrings($fields, $formId, $package)
     {
         $extractedFields = [];
+        $unusedFields = [];
 
         // Handle both array of fields and single field objects
         if (is_array($fields)) {
             foreach ($fields as $field) {
-                $this->extractFieldStrings($extractedFields, $field, $formId);
+                $this->extractFieldStrings($extractedFields, $field, $formId, '', $unusedFields);
             }
         } else {
             // If a single object was passed (for submit button or step elements)
-            $this->extractFieldStrings($extractedFields, $fields, $formId);
+            $this->extractFieldStrings($extractedFields, $fields, $formId, '', $unusedFields);
         }
 
-        foreach ($extractedFields as $key => $value) {
+        return $this->registerPackageStrings($extractedFields, $unusedFields, $formId, $package);
+    }
+
+    // An unused string stays registered while it has translation text; wpml_delete_unused_package_strings would drop its translations.
+    private function registerPackageStrings($usedStrings, $unusedStrings, $formId, $package)
+    {
+        $strings = $usedStrings + $this->filterTranslatedStrings('fluent-forms-' . $formId, $unusedStrings);
+
+        foreach ($strings as $key => $value) {
             $type = 'LINE';
             if (is_string($value) && (preg_match('/{([^}]+)}/', $value) || preg_match('/#([^#]+)#/', $value) || strpos($value, '<') !== false)) {
                 $type = 'AREA';
@@ -3173,11 +3229,60 @@ class SettingsController
             do_action('wpml_register_string', $value, $key, $package, $formId, $type);
         }
 
-        return $extractedFields;
+        return $strings;
+    }
+
+    private function filterTranslatedStrings($context, $strings)
+    {
+        if (!$strings) {
+            return [];
+        }
+
+        global $wpdb;
+
+        // WPML stores a package string name with spaces and brackets turned into '-', cut to its name column length.
+        // Each name goes in as typed and lowercased: the default collation ignores case, a utf8mb4_bin one does not.
+        // Text on a legacy key counts too: moveLegacyKeyTranslationsToCurrentKeys moves it once the current key is kept.
+        $namesByStoredName = [];
+        $queryNames = [];
+        foreach (array_keys($strings) as $name) {
+            foreach (array_merge([$name], $this->getLegacyTranslationKeys($name)) as $candidateName) {
+                $storedName = preg_replace('/[ \[\]]+/', '-', $candidateName);
+                if (strlen($storedName) > WPML_STRING_TABLE_NAME_CONTEXT_LENGTH) {
+                    $storedName = mb_substr($storedName, 0, WPML_STRING_TABLE_NAME_CONTEXT_LENGTH);
+                }
+                $namesByStoredName[strtolower($storedName)] = $name;
+                $queryNames[$storedName] = true;
+                $queryNames[strtolower($storedName)] = true;
+            }
+        }
+
+        // A job row has no text until the translator delivers; dropping the string would lose the job.
+        $servedStatuses = array_keys($this->getServedTranslationRanks());
+        $translatedStoredNames = $wpdb->get_col($wpdb->prepare(
+            "SELECT DISTINCT strings.name
+            FROM {$wpdb->prefix}icl_strings AS strings
+            INNER JOIN {$wpdb->prefix}icl_string_translations AS translations ON strings.id = translations.string_id
+            WHERE strings.context = %s
+            AND (translations.value <> '' OR translations.status NOT IN (" . implode(', ', array_fill(0, count($servedStatuses), '%d')) . '))
+            AND strings.name IN (' . implode(', ', array_fill(0, count($queryNames), '%s')) . ')',
+            array_merge([$context], $servedStatuses, array_keys($queryNames))
+        ));
+
+        $translatedStrings = [];
+        foreach ($translatedStoredNames as $storedName) {
+            $storedName = strtolower($storedName);
+            if (isset($namesByStoredName[$storedName])) {
+                $name = $namesByStoredName[$storedName];
+                $translatedStrings[$name] = $strings[$name];
+            }
+        }
+
+        return $translatedStrings;
     }
 
     // Extract all translatable strings form fields
-    private function extractFieldStrings(&$fields, $field, $formId, $prefix = '')
+    private function extractFieldStrings(&$fields, $field, $formId, $prefix = '', &$unusedFields = [])
     {
         if (is_array($field)) {
             $field = json_decode(json_encode($field));
@@ -3200,7 +3305,7 @@ class SettingsController
         if (!$fieldIdentifier) {
             // Imported or old forms can hold a container with no identifier; its fields keep the outer prefix.
             if (isset($field->element) && in_array($field->element, ['container', 'repeater_container'], true)) {
-                $this->extractContainerColumnStrings($fields, $field, $formId, $prefix);
+                $this->extractContainerColumnStrings($fields, $field, $formId, $prefix, $unusedFields);
             }
             return;
         }
@@ -3247,27 +3352,39 @@ class SettingsController
 
         // Gated: Pro backfills defaults on every checkable field, but
         // Checkable.php renders them only when the toggle is 'yes'.
+        $otherOptionStrings = [];
+
+        // A blank label still reaches storage as 'Other'. The literal is
+        // deliberate: __() would resolve in the saving admin's locale.
+        $otherOptionStrings["{$fieldIdentifier}->other_option_label"] = '' !== $otherOptionLabel
+            ? $field->settings->other_option_label
+            : 'Other';
+
+        if (!empty($field->settings->other_option_placeholder)) {
+            $otherOptionStrings["{$fieldIdentifier}->other_option_placeholder"] = $field->settings->other_option_placeholder;
+        }
+
+        if (!empty($field->settings->other_option_required_message)) {
+            $otherOptionStrings["{$fieldIdentifier}->other_option_required_message"] = $field->settings->other_option_required_message;
+        }
+
         if ($otherOptionEnabled) {
-            // A blank label still reaches storage as 'Other'. The literal is
-            // deliberate: __() would resolve in the saving admin's locale.
-            $fields["{$fieldIdentifier}->other_option_label"] = '' !== $otherOptionLabel
-                ? $field->settings->other_option_label
-                : 'Other';
-
-            if (!empty($field->settings->other_option_placeholder)) {
-                $fields["{$fieldIdentifier}->other_option_placeholder"] = $field->settings->other_option_placeholder;
-            }
-
-            if (!empty($field->settings->other_option_required_message)) {
-                $fields["{$fieldIdentifier}->other_option_required_message"] = $field->settings->other_option_required_message;
-            }
+            $fields = array_merge($fields, $otherOptionStrings);
+        } elseif (isset($field->settings->enable_other_option)) {
+            $unusedFields = array_merge($unusedFields, $otherOptionStrings);
         }
 
         // Handle validation messages
         if (!empty($field->settings->validation_rules)) {
             foreach ($field->settings->validation_rules as $rule => $details) {
-                if (!empty($details->message)) {
+                if (empty($details->message)) {
+                    continue;
+                }
+
+                if ($this->isFieldRuleMessageShown($rule, $details)) {
                     $fields["{$fieldIdentifier}->Validation Rules->{$rule}"] = $details->message;
+                } else {
+                    $unusedFields["{$fieldIdentifier}->Validation Rules->{$rule}"] = $details->message;
                 }
             }
         }
@@ -3310,7 +3427,7 @@ class SettingsController
             case 'address':
                 if (!empty($field->fields)) {
                     foreach ($field->fields as $subFieldName => $subField) {
-                        $this->extractFieldStrings($fields, $subField, $formId, $fieldIdentifier . '_');
+                        $this->extractFieldStrings($fields, $subField, $formId, $fieldIdentifier . '_', $unusedFields);
                     }
                 }
                 break;
@@ -3429,7 +3546,7 @@ class SettingsController
 
             case 'container':
             case 'repeater_container':
-                $this->extractContainerColumnStrings($fields, $field, $formId, $fieldIdentifier . '_container_');
+                $this->extractContainerColumnStrings($fields, $field, $formId, $fieldIdentifier . '_container_', $unusedFields);
                 break;
 
             case 'repeater_field':
@@ -3466,7 +3583,7 @@ class SettingsController
                         }
 
                         // Continue with recursive extraction
-                        $this->extractFieldStrings($fields, $repeaterField, $formId, $repeaterPrefix);
+                        $this->extractFieldStrings($fields, $repeaterField, $formId, $repeaterPrefix, $unusedFields);
                     }
                 }
                 break;
@@ -3669,7 +3786,7 @@ class SettingsController
         }
     }
 
-    private function extractContainerColumnStrings(&$fields, $container, $formId, $prefix)
+    private function extractContainerColumnStrings(&$fields, $container, $formId, $prefix, &$unusedFields = [])
     {
         if (empty($container->columns)) {
             return;
@@ -3681,15 +3798,85 @@ class SettingsController
             }
 
             foreach ($column->fields as $columnField) {
-                $this->extractFieldStrings($fields, $columnField, $formId, $prefix);
+                $this->extractFieldStrings($fields, $columnField, $formId, $prefix, $unusedFields);
             }
         }
     }
 
+    // Free skips a rule whose value is off, and shows the hooked global message instead of the field's own.
+    private function isFieldRuleMessageShown($rule, $details)
+    {
+        if (empty($details->value)) {
+            return false;
+        }
+
+        return empty($details->global) || !has_filter('fluentform/get_global_message_' . $rule);
+    }
+
+    // Each check copies the condition free or Pro uses before it shows that feature's texts.
+    // Quiz, Akismet and token spam texts stay on every form: their settings save outside the form save and fire no hook.
+    private function getFormFeaturesWithDefaultStrings($formId, $formFieldsJson)
+    {
+        $formParser = new \FluentForm\App\Services\Parser\Form((object) ['id' => $formId, 'form_fields' => $formFieldsJson]);
+        $fields = $this->flattenFormFields($formParser->getFields(true));
+        $elements = array_column($fields, 'element');
+
+        return [
+            'payment'              => $formParser->hasPaymentFields(),
+            'save_progress'        => in_array('save_progress_button', $elements, true),
+            'file_upload'          => (bool) array_intersect(['input_file', 'input_image', 'featured_image'], $elements),
+            'survey'               => (bool) array_intersect(Helper::getReportableInputs(), $elements),
+            'inventory'            => (bool) array_filter($fields, function ($field) {
+                return ArrayHelper::get($field, 'settings.inventory_type');
+            }),
+            'calculation'          => (bool) array_filter($fields, function ($field) {
+                return ArrayHelper::get($field, 'settings.calculation_settings.status')
+                    && ArrayHelper::get($field, 'settings.calculation_settings.formula');
+            }),
+            'address_autocomplete' => (bool) array_filter($fields, function ($field) {
+                return 'address' === ArrayHelper::get($field, 'element') && $this->hasAddressAutocomplete($field);
+            }),
+        ];
+    }
+
+    // Same provider rule as free's Address component, including the legacy Google toggle.
+    private function hasAddressAutocomplete($addressField)
+    {
+        $provider = ArrayHelper::get($addressField, 'settings.autocomplete_provider');
+
+        if (null === $provider) {
+            return 'yes' === ArrayHelper::get($addressField, 'settings.enable_g_autocomplete');
+        }
+
+        return in_array($provider, ['google', 'html5'], true);
+    }
+
+    private function flattenFormFields($fields)
+    {
+        $flatFields = [];
+
+        foreach ((array) $fields as $field) {
+            if (!is_array($field)) {
+                continue;
+            }
+
+            $flatFields[] = $field;
+
+            foreach ((array) ArrayHelper::get($field, 'columns', []) as $column) {
+                $flatFields = array_merge($flatFields, $this->flattenFormFields(ArrayHelper::get((array) $column, 'fields', [])));
+            }
+
+            $flatFields = array_merge($flatFields, $this->flattenFormFields(ArrayHelper::get($field, 'fields', [])));
+        }
+
+        return $flatFields;
+    }
+
     // Extract translatable strings from form settings
-    private function extractAndRegisterFormSettingsStrings($settings, $formId, $package)
+    private function extractAndRegisterFormSettingsStrings($settings, $formId, $package, $formFieldsJson)
     {
         $extractedStrings = [];
+        $unusedStrings = [];
         $formSettings = [];
 
         if (!empty($settings['formSettings']) && is_array($settings['formSettings'])) {
@@ -3722,49 +3909,24 @@ class SettingsController
             }
         }
 
-        // Restriction messages
+        // Registered whatever their toggles say: the Share Page and Conversational Design saves
+        // turn restrictions on through saveFormRestrictions(), which fires no hook.
         if (isset($formSettings['restrictions'])) {
-            $restrictions = $formSettings['restrictions'];
+            $restrictionMessages = [
+                'limit_reached_message'       => 'limitNumberOfEntries.limitReachedMsg',
+                'pending_message'             => 'scheduleForm.pendingMsg',
+                'expired_message'             => 'scheduleForm.expiredMsg',
+                'require_login_message'       => 'requireLogin.requireLoginMsg',
+                'empty_submission_message'    => 'denyEmptySubmission.message',
+                'ip_restriction_message'      => 'restrictForm.fields.ip.message',
+                'country_restriction_message' => 'restrictForm.fields.country.message',
+                'keyword_restriction_message' => 'restrictForm.fields.keywords.message',
+            ];
 
-            // Entry limit message
-            if (isset($restrictions['limitNumberOfEntries']['limitReachedMsg'])) {
-                $extractedStrings["form_{$formId}_limit_reached_message"] = $restrictions['limitNumberOfEntries']['limitReachedMsg'];
-            }
-
-            // Schedule messages
-            if (isset($restrictions['scheduleForm'])) {
-                if (isset($restrictions['scheduleForm']['pendingMsg'])) {
-                    $extractedStrings["form_{$formId}_pending_message"] = $restrictions['scheduleForm']['pendingMsg'];
-                }
-                if (isset($restrictions['scheduleForm']['expiredMsg'])) {
-                    $extractedStrings["form_{$formId}_expired_message"] = $restrictions['scheduleForm']['expiredMsg'];
-                }
-            }
-
-            // Login requirement message
-            if (isset($restrictions['requireLogin']['requireLoginMsg'])) {
-                $extractedStrings["form_{$formId}_require_login_message"] = $restrictions['requireLogin']['requireLoginMsg'];
-            }
-
-            // Empty submission message
-            if (isset($restrictions['denyEmptySubmission']['message'])) {
-                $extractedStrings["form_{$formId}_empty_submission_message"] = $restrictions['denyEmptySubmission']['message'];
-            }
-
-            // Form restriction messages
-            if (isset($restrictions['restrictForm']['fields'])) {
-                $restrictFields = $restrictions['restrictForm']['fields'];
-
-                if (isset($restrictFields['ip']['message'])) {
-                    $extractedStrings["form_{$formId}_ip_restriction_message"] = $restrictFields['ip']['message'];
-                }
-
-                if (isset($restrictFields['country']['message'])) {
-                    $extractedStrings["form_{$formId}_country_restriction_message"] = $restrictFields['country']['message'];
-                }
-
-                if (isset($restrictFields['keywords']['message'])) {
-                    $extractedStrings["form_{$formId}_keyword_restriction_message"] = $restrictFields['keywords']['message'];
+            foreach ($restrictionMessages as $name => $messagePath) {
+                $message = ArrayHelper::get($formSettings['restrictions'], $messagePath);
+                if (null !== $message) {
+                    $extractedStrings["form_{$formId}_{$name}"] = $message;
                 }
             }
         }
@@ -3792,16 +3954,24 @@ class SettingsController
         // Double Opt-in Settings
         if (isset($settings['double_optin_settings'])) {
             foreach ($settings['double_optin_settings'] as $optinSettings) {
+                $optinStrings = [];
+
                 if (isset($optinSettings['confirmation_message'])) {
-                    $extractedStrings["form_{$formId}_optin_confirmation_message"] = $optinSettings['confirmation_message'];
+                    $optinStrings["form_{$formId}_optin_confirmation_message"] = $optinSettings['confirmation_message'];
                 }
 
                 if (isset($optinSettings['email_subject'])) {
-                    $extractedStrings["form_{$formId}_optin_email_subject"] = $optinSettings['email_subject'];
+                    $optinStrings["form_{$formId}_optin_email_subject"] = $optinSettings['email_subject'];
                 }
 
                 if (isset($optinSettings['email_body'])) {
-                    $extractedStrings["form_{$formId}_optin_email_body"] = $optinSettings['email_body'];
+                    $optinStrings["form_{$formId}_optin_email_body"] = $optinSettings['email_body'];
+                }
+
+                if ('yes' === ArrayHelper::get($optinSettings, 'status')) {
+                    $extractedStrings += $optinStrings;
+                } else {
+                    $unusedStrings += $optinStrings;
                 }
 
                 break;
@@ -3812,7 +3982,12 @@ class SettingsController
         if (isset($settings['advancedValidationSettings'])) {
             foreach ($settings['advancedValidationSettings'] as $validationSettings) {
                 if (isset($validationSettings['error_message'])) {
-                    $extractedStrings["form_{$formId}_advanced_validation_error"] = $validationSettings['error_message'];
+                    $validationStrings = ["form_{$formId}_advanced_validation_error" => $validationSettings['error_message']];
+                    if (!empty($validationSettings['status'])) {
+                        $extractedStrings += $validationStrings;
+                    } else {
+                        $unusedStrings += $validationStrings;
+                    }
                     break; // Only process the first one
                 }
             }
@@ -4071,7 +4246,7 @@ class SettingsController
             $adminApprovalSettings = is_array($settings['admin_approval_settings'])
                 ? (reset($settings['admin_approval_settings']) ?: [])
                 : $settings['admin_approval_settings'];
-            
+
             if (isset($adminApprovalSettings['approval_pending_message'])) {
                 $extractedStrings["form_{$formId}_admin_approval_pending_message"] = $adminApprovalSettings['approval_pending_message'];
             }
@@ -4081,11 +4256,11 @@ class SettingsController
             if (isset($adminApprovalSettings['approval_failed_message'])) {
                 $extractedStrings["form_{$formId}_admin_approval_failed_message"] = $adminApprovalSettings['approval_failed_message'];
             }
-            
+
             $extractedStrings["form_{$formId}_admin_approval_email_subject"] = ArrayHelper::get(
                 $adminApprovalSettings, 'email_subject', 'Submission Declined'
             );
-            
+
             if (isset($adminApprovalSettings['email_body'])) {
                 $extractedStrings["form_{$formId}_admin_approval_email_body"] = $adminApprovalSettings['email_body'];
             }
@@ -4114,78 +4289,74 @@ class SettingsController
             }
         }
 
-        // Quiz "Not Graded" label - register default string for translation
-        // This is a default string that can be filtered, so we register the default for translation
-        // The filter will handle translation at runtime
+        $extractedStrings["form_{$formId}_javascript_handler_failed_message"] = __('Javascript handler could not be loaded. Form submission has been failed. Reload the page and try again', 'fluentform');
+        $extractedStrings["form_{$formId}_too_many_requests_message"] = __('Too Many Requests.', 'fluentform');
+
         $extractedStrings["form_{$formId}_quiz_no_grade_label"] = __('Not Graded', 'fluentformpro');
 
-        // Per-form runtime defaults that are localized in JS and need explicit registration.
-        $extractedStrings["form_{$formId}_file_upload_in_progress_message"] = __('File upload in progress. Please wait...', 'fluentform');
-        $extractedStrings["form_{$formId}_javascript_handler_failed_message"] = __('Javascript handler could not be loaded. Form submission has been failed. Reload the page and try again', 'fluentform');
+        $defaultStrings['file_upload']["form_{$formId}_file_upload_in_progress_message"] = __('File upload in progress. Please wait...', 'fluentform');
 
-        $extractedStrings["form_{$formId}_payment_stock_out_message"] = __('This Item is Stock Out', 'fluentform');
-        $extractedStrings["form_{$formId}_payment_item_label"] = __('Item', 'fluentform');
-        $extractedStrings["form_{$formId}_payment_price_label"] = __('Price', 'fluentform');
-        $extractedStrings["form_{$formId}_payment_qty_label"] = __('Qty', 'fluentform');
-        $extractedStrings["form_{$formId}_payment_line_total_label"] = __('Line Total', 'fluentform');
-        $extractedStrings["form_{$formId}_payment_sub_total_label"] = __('Sub Total', 'fluentform');
-        $extractedStrings["form_{$formId}_payment_discount_label"] = __('Discount', 'fluentform');
-        $extractedStrings["form_{$formId}_payment_total_label"] = __('Total', 'fluentform');
-        $extractedStrings["form_{$formId}_payment_signup_fee_label"] = __('Signup Fee', 'fluentform');
-        $extractedStrings["form_{$formId}_payment_trial_label"] = __('Trial', 'fluentform');
-        $extractedStrings["form_{$formId}_payment_processing_text"] = __('Processing...', 'fluentform');
-        $extractedStrings["form_{$formId}_payment_confirming_text"] = __('Confirming...', 'fluentform');
+        $defaultStrings['payment']["form_{$formId}_payment_stock_out_message"] = __('This Item is Stock Out', 'fluentform');
+        $defaultStrings['payment']["form_{$formId}_payment_item_label"] = __('Item', 'fluentform');
+        $defaultStrings['payment']["form_{$formId}_payment_price_label"] = __('Price', 'fluentform');
+        $defaultStrings['payment']["form_{$formId}_payment_qty_label"] = __('Qty', 'fluentform');
+        $defaultStrings['payment']["form_{$formId}_payment_line_total_label"] = __('Line Total', 'fluentform');
+        $defaultStrings['payment']["form_{$formId}_payment_sub_total_label"] = __('Sub Total', 'fluentform');
+        $defaultStrings['payment']["form_{$formId}_payment_discount_label"] = __('Discount', 'fluentform');
+        $defaultStrings['payment']["form_{$formId}_payment_total_label"] = __('Total', 'fluentform');
+        $defaultStrings['payment']["form_{$formId}_payment_signup_fee_label"] = __('Signup Fee', 'fluentform');
+        $defaultStrings['payment']["form_{$formId}_payment_trial_label"] = __('Trial', 'fluentform');
+        $defaultStrings['payment']["form_{$formId}_payment_processing_text"] = __('Processing...', 'fluentform');
+        $defaultStrings['payment']["form_{$formId}_payment_confirming_text"] = __('Confirming...', 'fluentform');
 
-        $extractedStrings["form_{$formId}_save_progress_copy_button"] = __('Copy', 'fluentform');
-        $extractedStrings["form_{$formId}_save_progress_email_button"] = __('Email', 'fluentform');
-        $extractedStrings["form_{$formId}_save_progress_email_placeholder"] = __('Your Email Here', 'fluentform');
-        $extractedStrings["form_{$formId}_save_progress_copy_success"] = __('Copied', 'fluentform');
+        $defaultStrings['save_progress']["form_{$formId}_save_progress_copy_button"] = __('Copy', 'fluentform');
+        $defaultStrings['save_progress']["form_{$formId}_save_progress_email_button"] = __('Email', 'fluentform');
+        $defaultStrings['save_progress']["form_{$formId}_save_progress_email_placeholder"] = __('Your Email Here', 'fluentform');
+        $defaultStrings['save_progress']["form_{$formId}_save_progress_copy_success"] = __('Copied', 'fluentform');
 
-        $extractedStrings["form_{$formId}_address_autocomplete_please_wait"] = __('Please wait ...', 'fluentform');
-        $extractedStrings["form_{$formId}_address_autocomplete_location_not_determined"] = __('Could not determine address from location.', 'fluentform');
-        $extractedStrings["form_{$formId}_address_autocomplete_address_fetch_failed"] = __('Failed to fetch address from coordinates.', 'fluentform');
-        $extractedStrings["form_{$formId}_address_autocomplete_geolocation_failed"] = __('Geolocation failed or was denied.', 'fluentform');
-        $extractedStrings["form_{$formId}_address_autocomplete_geolocation_not_supported"] = __('Geolocation is not supported by this browser.', 'fluentform');
+        $defaultStrings['address_autocomplete']["form_{$formId}_address_autocomplete_please_wait"] = __('Please wait ...', 'fluentform');
+        $defaultStrings['address_autocomplete']["form_{$formId}_address_autocomplete_location_not_determined"] = __('Could not determine address from location.', 'fluentform');
+        $defaultStrings['address_autocomplete']["form_{$formId}_address_autocomplete_address_fetch_failed"] = __('Failed to fetch address from coordinates.', 'fluentform');
+        $defaultStrings['address_autocomplete']["form_{$formId}_address_autocomplete_geolocation_failed"] = __('Geolocation failed or was denied.', 'fluentform');
+        $defaultStrings['address_autocomplete']["form_{$formId}_address_autocomplete_geolocation_not_supported"] = __('Geolocation is not supported by this browser.', 'fluentform');
 
-        $extractedStrings["form_{$formId}_payment_gateway_request_failed"] = __('Request failed. Please try again', 'fluentform');
-        $extractedStrings["form_{$formId}_payment_gateway_payment_failed"] = __('Payment process failed!', 'fluentform');
-        $extractedStrings["form_{$formId}_payment_gateway_no_method_found"] = __('No method found', 'fluentform');
-        $extractedStrings["form_{$formId}_payment_gateway_processing_text"] = __('Processing...', 'fluentform');
+        $defaultStrings['payment']["form_{$formId}_payment_gateway_request_failed"] = __('Request failed. Please try again', 'fluentform');
+        $defaultStrings['payment']["form_{$formId}_payment_gateway_payment_failed"] = __('Payment process failed!', 'fluentform');
+        $defaultStrings['payment']["form_{$formId}_payment_gateway_no_method_found"] = __('No method found', 'fluentform');
+        $defaultStrings['payment']["form_{$formId}_payment_gateway_processing_text"] = __('Processing...', 'fluentform');
 
         $extractedStrings["form_{$formId}_token_based_validation_message"] = __('Suspicious activity detected. Form submission blocked', 'fluentform');
-        $extractedStrings["form_{$formId}_survey_votes_text"] = __(' votes', 'fluentformpro');
-        $extractedStrings["form_{$formId}_survey_label_label"] = __('yes', 'fluentformpro');
-        $extractedStrings["form_{$formId}_survey_label_counts"] = __('yes', 'fluentformpro');
-        $extractedStrings["form_{$formId}_survey_label_default"] = __('yes', 'fluentformpro');
-        $extractedStrings["form_{$formId}_survey_counts_default"] = __('yes', 'fluentformpro');
+        $defaultStrings['survey']["form_{$formId}_survey_votes_text"] = __(' votes', 'fluentformpro');
+        $defaultStrings['survey']["form_{$formId}_survey_label_label"] = __('yes', 'fluentformpro');
+        $defaultStrings['survey']["form_{$formId}_survey_label_counts"] = __('yes', 'fluentformpro');
+        $defaultStrings['survey']["form_{$formId}_survey_label_default"] = __('yes', 'fluentformpro');
+        $defaultStrings['survey']["form_{$formId}_survey_counts_default"] = __('yes', 'fluentformpro');
         $extractedStrings["form_{$formId}_quiz_result_title"] = __('Quiz Result', 'fluentformpro');
-        $extractedStrings["form_{$formId}_payment_success_title"] = __('Payment Success', 'fluentform');
-        $extractedStrings["form_{$formId}_payment_failed_title"] = __('Payment Failed', 'fluentform');
-        $extractedStrings["form_{$formId}_payment_pending_title"] = __('Payment was not marked as paid', 'fluentform');
-        $extractedStrings["form_{$formId}_payment_pending_message"] = __('Looks like you have is still on pending status', 'fluentform');
-        $extractedStrings["form_{$formId}_calculation_error_message"] = __('Calculation error occurred', 'fluentformpro');
-        $extractedStrings["form_{$formId}_calculation_invalid_formula"] = __('Invalid formula provided', 'fluentformpro');
-        $extractedStrings["form_{$formId}_calculation_division_by_zero"] = __('Division by zero error', 'fluentformpro');
-        $extractedStrings["form_{$formId}_inventory_insufficient_stock"] = __('Insufficient stock available', 'fluentformpro');
-        $extractedStrings["form_{$formId}_inventory_stock_limit_reached"] = __('Stock limit has been reached', 'fluentformpro');
+        $defaultStrings['payment']["form_{$formId}_payment_success_title"] = __('Payment Success', 'fluentform');
+        $defaultStrings['payment']["form_{$formId}_payment_failed_title"] = __('Payment Failed', 'fluentform');
+        $defaultStrings['payment']["form_{$formId}_payment_pending_title"] = __('Payment was not marked as paid', 'fluentform');
+        $defaultStrings['payment']["form_{$formId}_payment_pending_message"] = __('Looks like you have is still on pending status', 'fluentform');
+        $defaultStrings['calculation']["form_{$formId}_calculation_error_message"] = __('Calculation error occurred', 'fluentformpro');
+        $defaultStrings['calculation']["form_{$formId}_calculation_invalid_formula"] = __('Invalid formula provided', 'fluentformpro');
+        $defaultStrings['calculation']["form_{$formId}_calculation_division_by_zero"] = __('Division by zero error', 'fluentformpro');
+        $defaultStrings['inventory']["form_{$formId}_inventory_insufficient_stock"] = __('Insufficient stock available', 'fluentformpro');
+        $defaultStrings['inventory']["form_{$formId}_inventory_stock_limit_reached"] = __('Stock limit has been reached', 'fluentformpro');
 
-        // Global security/spam defaults - same message for all forms but translatable per-form
         $extractedStrings["form_{$formId}_akismet_spam_message"] = __('Submission marked as spammed. Please try again', 'fluentform');
-        $extractedStrings["form_{$formId}_too_many_requests_message"] = __('Too Many Requests.', 'fluentform');
         $extractedStrings["form_{$formId}_quiz_personality_fallback_label"] = __('Did not match any options!', 'fluentformpro');
+
+        $usedFeatures = $this->getFormFeaturesWithDefaultStrings($formId, $formFieldsJson);
+        foreach ($defaultStrings as $feature => $strings) {
+            if (!empty($usedFeatures[$feature])) {
+                $extractedStrings += $strings;
+            } else {
+                $unusedStrings += $strings;
+            }
+        }
 
         $extractedStrings += $this->getConversationalTextStrings($formId);
 
-        foreach ($extractedStrings as $key => $value) {
-            $type = 'LINE';
-            if (is_string($value) && (preg_match('/{([^}]+)}/', $value) || preg_match('/#([^#]+)#/', $value) || strpos($value, '<') !== false)) {
-                $type = 'AREA';
-            }
-
-            do_action('wpml_register_string', $value, $key, $package, $formId, $type);
-        }
-
-        return $extractedStrings;
+        return $this->registerPackageStrings($extractedStrings, $unusedStrings, $formId, $package);
     }
 
     /**
